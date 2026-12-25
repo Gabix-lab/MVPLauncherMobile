@@ -1,0 +1,29 @@
+[workspace]
+members = ["crates/launcher-core", "crates/android-bridge", "crates/jvm-probe"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+log = "0.4"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+sha1 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+lzma-rs = "0.3"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+urlencoding = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

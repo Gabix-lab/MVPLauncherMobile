@@ -1,0 +1,14 @@
+[package]
+name = "jvm-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Onallo JVM smoke teszt: libjvm betoltese es JVM inditasa JNI_CreateJavaVM-mal"
+
+[[bin]]
+name = "jvm-probe"
+path = "src/main.rs"
+
+[dependencies]
+libloading = "0.8"
+jni-sys = "0.4"

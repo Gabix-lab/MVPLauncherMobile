@@ -1,0 +1,23 @@
+[package]
+name = "launcher-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-fuggetlen MVP Launcher mag: letoltes, Fabric, JRE, inditasi terv, modok"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+rustls.workspace = true
+sha1.workspace = true
+md-5.workspace = true
+hex.workspace = true
+lzma-rs.workspace = true
+tar.workspace = true
+zip.workspace = true
+urlencoding.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
