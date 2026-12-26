@@ -43,6 +43,11 @@ impl Abi {
         }
     }
 
+    /// Igaz, ha az ABI 32 bites (a JVM címtartománya korlátozott).
+    pub fn is_32_bit(self) -> bool {
+        matches!(self, Abi::Arm | Abi::X86)
+    }
+
     /// A Mojang szabályokhoz használt `os.arch` érték.
     pub fn os_arch(self) -> &'static str {
         match self {

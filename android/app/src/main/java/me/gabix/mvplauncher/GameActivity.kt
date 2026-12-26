@@ -84,6 +84,8 @@ class GameActivity : Activity() {
         private const val POLL_MS = 500L
         private const val MAX_LOG_CHARS = 60_000
         private const val TAG = "mvp-game"
+        // 32 bites ABI-n a JVM címtartománya nem bír el 1024 MB-ot (fölötte el sem indul).
+        private const val RAM_MAX_32BIT = 768
         private const val LWJGL_ASSET = "lwjgl3/lwjgl-glfw-classes.jar"
         private const val PREFS = "mvp_prefs"
         private const val PREF_TOUCH_CONTROLS = "touch_controls"
@@ -2611,7 +2613,11 @@ class GameActivity : Activity() {
      */
     private fun clampRamToDevice(): Int {
         val total = NativeBridge.deviceTotalRamMb(this)
-        val maxMb = maxOf(512, 512 + ((total - 512) / 256) * 256)
+        var maxMb = maxOf(512, 512 + ((total - 512) / 256) * 256)
+        // 32 bites ABI-n (pl. armeabi-v7a) a JVM címtere nem bír el többet a
+        // 768 MB-nál: fölötte a JVM el sem indul ("Could not reserve enough
+        // space for ... object heap"), így a játék azonnal bezáródna.
+        if (Build.SUPPORTED_64_BIT_ABIS.isEmpty()) maxMb = minOf(maxMb, RAM_MAX_32BIT)
         val obj = NativeBridge.getSettings().optJSONObject("settings")
         val current = obj?.optInt("ramMb", 4096) ?: 4096
         val clamped = current.coerceIn(512, maxMb)

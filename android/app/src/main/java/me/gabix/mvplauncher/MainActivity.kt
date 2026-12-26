@@ -56,6 +56,9 @@ class MainActivity : Activity() {
 
         private const val RAM_MIN = 512
         private const val RAM_STEP = 256
+        // 32 bites ABI-n (armeabi-v7a, x86) a JVM címtartománya nem bír el 1024 MB-ot:
+        // fölötte a JVM el sem indul, ezért ott ez a felső korlát.
+        private const val RAM_MAX_32BIT = 768
 
         private const val REQ_MS_LOGIN = 4001
 
@@ -282,11 +285,19 @@ class MainActivity : Activity() {
     private fun findProfile(name: String): JSONObject? =
         accountProfiles().firstOrNull { it.optString("name", "") == name }
 
-    /** A csúszka felső értéke: az eszköz teljes memóriája 256 MB-os lépésre lefelé kerekítve. */
+    /** Igaz, ha az eszköz csak 32 bites ABI-t támogat (pl. armeabi-v7a). */
+    private fun is32BitDevice(): Boolean = Build.SUPPORTED_64_BIT_ABIS.isEmpty()
+
+    /**
+     * A csúszka felső értéke: az eszköz teljes memóriája 256 MB-os lépésre lefelé
+     * kerekítve. 32 bites eszközön a JVM címtere legfeljebb [RAM_MAX_32BIT] MB-ot
+     * bír el, ezért ott a csúszka maximuma annyi.
+     */
     private fun ramMaxMb(): Int {
         val total = NativeBridge.deviceTotalRamMb(this)
         val stepped = RAM_MIN + ((total - RAM_MIN) / RAM_STEP) * RAM_STEP
-        return maxOf(RAM_MIN, stepped)
+        val deviceMax = maxOf(RAM_MIN, stepped)
+        return if (is32BitDevice()) minOf(deviceMax, RAM_MAX_32BIT) else deviceMax
     }
 
     private fun ramMb(): Int = settings.optInt("ramMb", 4096).coerceIn(RAM_MIN, ramMaxMb())
@@ -1351,7 +1362,12 @@ class MainActivity : Activity() {
         ramCard.addView(ramLabel)
         val maxMb = ramMaxMb()
         val totalMb = NativeBridge.deviceTotalRamMb(this)
-        ramCard.addView(label("Memória a Minecraft JVM számára (JRE 17). Az eszközön összesen $totalMb MB RAM van; ajánlott: 2048-4096 MB.", 12f, COLOR_MUTED))
+        val ramHint = if (is32BitDevice()) {
+            "Memória a Minecraft JVM számára (JRE 17). Az eszközön összesen $totalMb MB RAM van, de 32 bites (${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm"}), ezért a JVM legfeljebb $maxMb MB-ot kaphat."
+        } else {
+            "Memória a Minecraft JVM számára (JRE 17). Az eszközön összesen $totalMb MB RAM van; ajánlott: 2048-4096 MB."
+        }
+        ramCard.addView(label(ramHint, 12f, COLOR_MUTED))
         ramCard.addView(vSpace(6))
         ramSeek = SeekBar(this).apply {
             max = (maxMb - RAM_MIN) / RAM_STEP

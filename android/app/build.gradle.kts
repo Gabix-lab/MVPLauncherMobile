@@ -11,7 +11,7 @@ android {
         applicationId = "me.gabix.mvplauncher"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
+        versionCode = 3
         versionName = "0.0.2"
 
         // Csak a Rust híd által támogatott ABI-k. A jniLibs/<ABI>/libandroid_bridge.so

@@ -518,7 +518,20 @@ fn build_plan_inner(
     }
 
     // Memória és GC beállítások: a verzió JSON `-cp` argumentuma elé kerülnek.
-    let ram = settings.ram_mb.clamp(crate::settings::MIN_RAM_MB, crate::settings::MAX_RAM_MB);
+    // 32 bites ABI-n a JVM címtartománya nem bír el 1024 MB-ot: fölötte a JVM
+    // el sem indul, ezért ott a felső korlát `MAX_RAM_MB_32BIT`.
+    let max_ram = if abi.is_32_bit() {
+        crate::settings::MAX_RAM_MB_32BIT
+    } else {
+        crate::settings::MAX_RAM_MB
+    };
+    let ram = settings.ram_mb.clamp(crate::settings::MIN_RAM_MB, max_ram);
+    if settings.ram_mb > max_ram {
+        notes.push(format!(
+            "A beállított RAM ({} MB) 32 bites ({}) eszközön túl sok: a JVM legfeljebb {} MB-ot kaphat, ezért {} MB lett kiválasztva.",
+            settings.ram_mb, abi.id(), max_ram, ram
+        ));
+    }
     let mut mem_and_gc: Vec<String> = vec![
         format!("-Xmx{ram}M"),
         format!("-Xms{}M", ram.min(512)),
@@ -874,5 +887,35 @@ mod tests {
         let settings = Settings::default();
         let err = build_plan(&paths, &settings, "1.20", Abi::Arm64).unwrap_err();
         assert!(err.to_string().contains("nincs telepítve"));
+    }
+
+    #[test]
+    fn android_32bit_plan_caps_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        write_fake_install(&paths, "1.19.4");
+        let mut settings = Settings::default();
+        settings.set_offline_profile("Gabix");
+        settings.ram_mb = 2048;
+        let rt = AndroidRuntime {
+            native_lib_dir: "/data/app/me.gabix.mvplauncher/lib/arm".into(),
+            lwjgl_jar: "/files/runtime/lwjgl3/lwjgl-glfw-classes.jar".into(),
+            window_width: 1600,
+            window_height: 720,
+            os_version: "11".into(),
+            timezone: "Europe/Budapest".into(),
+            language: "hu".into(),
+            resolv_conf: "/files/resolv.conf".into(),
+            gl_es_version: 3,
+        };
+        let plan = build_plan_android(&paths, &settings, "1.19.4", Abi::Arm, &rt).unwrap();
+        assert_eq!(plan.memory_mb, crate::settings::MAX_RAM_MB_32BIT);
+        assert!(plan.jvm_args.contains(&"-Xmx768M".to_string()));
+        assert!(!plan.jvm_args.iter().any(|a| a == "-Xmx2048M"));
+        assert!(plan.notes.iter().any(|n| n.contains("768")));
+        // 64 bites ABI-n a beállított érték marad.
+        let plan64 = build_plan_android(&paths, &settings, "1.19.4", Abi::Arm64, &rt).unwrap();
+        assert_eq!(plan64.memory_mb, 2048);
+        assert!(plan64.jvm_args.contains(&"-Xmx2048M".to_string()));
     }
 }

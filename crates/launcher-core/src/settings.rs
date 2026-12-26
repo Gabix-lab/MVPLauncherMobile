@@ -11,6 +11,10 @@ use std::path::Path;
 
 pub const MIN_RAM_MB: i32 = 512;
 pub const MAX_RAM_MB: i32 = 16384;
+/// 32 bites ABI-n (armeabi-v7a, x86) a JVM címtartománya nem bír el 1024 MB
+/// heapet ("Could not reserve enough space for ... object heap"), ezért ott
+/// ennek a felső korlátnak kell érvényesülnie.
+pub const MAX_RAM_MB_32BIT: i32 = 768;
 
 fn default_profiles() -> Vec<Profile> {
     vec![Profile::default()]
