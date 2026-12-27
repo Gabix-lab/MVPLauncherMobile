@@ -496,29 +496,49 @@ class GameActivity : Activity() {
     }
 
     private fun exitProcess() {
-        markCancelledIfStarting()
+        markExitedIfActive()
         bg.shutdownNow()
         Process.killProcess(Process.myPid())
         finish()
     }
 
     /**
-     * Ha a felhasználó még az indítás előtt lép ki (Back / "Folyamat leállítása"),
-     * ne tűnjön összeomlásnak: a `starting` állapotot `exited`-re írjuk, így a
-     * főképernyő nem mutat crash log ablakot. A `failed` állapotot meghagyjuk,
-     * hogy a hiba oka a launcherben is látszódjon.
+     * Ha a felhasználó szándékosan lép ki (Back / "Folyamat leállítása"),
+     * ne tűnjön összeomlásnak: a `starting` és a `running` állapotot `exited`-re
+     * írjuk, így a főképernyő nem mutat crash log ablakot. A `failed`
+     * állapotot meghagyjuk, hogy a hiba oka a launcherben is látszódjon.
      */
-    private fun markCancelledIfStarting() {
+    private fun markExitedIfActive() {
         try {
             if (!::statusFile.isInitialized) return
             if (!statusFile.isFile) return
             val o = JSONObject(statusFile.readText())
-            if (o.optString("state") == "starting") {
+            val state = o.optString("state")
+            if (state == "starting" || state == "running") {
                 o.put("state", "exited")
-                o.put("message", "Az indítás megszakítva.")
+                o.put(
+                    "message",
+                    if (state == "starting") "Az indítás megszakítva." else "A játék leállítva."
+                )
                 o.put("updatedAt", System.currentTimeMillis())
                 statusFile.writeText(o.toString())
             }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Indítás előtti hiba (pl. hiányzó LWJGL jar): a státuszfájlba is beírjuk. */
+    private fun writeFailedStatus(message: String) {
+        try {
+            if (!::statusFile.isInitialized) return
+            val o = JSONObject().apply {
+                put("state", "failed")
+                put("message", message)
+                put("version", version)
+                put("logFile", if (::logFile.isInitialized) logFile.absolutePath else "")
+                put("updatedAt", System.currentTimeMillis())
+            }
+            statusFile.writeText(o.toString())
         } catch (_: Throwable) {
         }
     }
@@ -2594,6 +2614,7 @@ class GameActivity : Activity() {
                 val err = init.optString("error").takeIf { it.isNotEmpty() } ?: "ismeretlen hiba"
                 runOnUiThread {
                     setStatus("A natív réteg nem inicializálható: $err", true)
+                    writeFailedStatus("A natív réteg nem inicializálható: $err")
                     finished = true
                 }
                 return@execute
@@ -2611,6 +2632,7 @@ class GameActivity : Activity() {
                     gameRunning = false
                     showOverlay()
                     setStatus(msg, true)
+                    writeFailedStatus(msg)
                     finished = true
                     pollOnce()
                 }

@@ -586,10 +586,12 @@ class MainActivity : Activity() {
         } catch (_: Throwable) {
         }
 
-        // Csak akkor jelezzünk hibát, ha a játék el sem jutott a futásig
-        // (starting), vagy explicit hibával állt le (failed). A rendes kilépés
-        // (exited) és a futó játék bezárása (running) nem crash.
-        val crashed = state.isEmpty() || state == "starting" || state == "failed"
+        // Hiba: a játék el sem jutott a futásig (starting), explicit hibával
+        // állt le (failed), vagy futás közben halt meg a folyamat (running,
+        // de a :game folyamat már nem él: összeomlás / a rendszer kilökte).
+        // A rendes kilépés (exited) és a még futó játék nem crash.
+        val crashed = state.isEmpty() || state == "starting" || state == "failed" ||
+            (state == "running" && !isGameProcessAlive())
         if (!crashed) return
 
         val logText = try {
@@ -601,10 +603,13 @@ class MainActivity : Activity() {
         val errorLines = crashErrorLines(logText)
         val detail = buildString {
             appendLine("Verzió: Minecraft $version")
-            appendLine(
-                "Állapot: ${if (state.isEmpty()) "ismeretlen" else state}" +
-                    (if (statusMsg.isNotEmpty()) " - ${shortStatusMessage(statusMsg)}" else "")
-            )
+            val stateText = when {
+                state.isEmpty() -> "ismeretlen"
+                state == "running" ->
+                    "running - a játék folyamata váratlanul leállt (összeomlás vagy a rendszer leállította)"
+                else -> state + (if (statusMsg.isNotEmpty()) " - ${shortStatusMessage(statusMsg)}" else "")
+            }
+            appendLine("Állapot: $stateText")
             appendLine("Eszköz: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}")
             appendLine("ABI: ${abiId.ifEmpty { Build.SUPPORTED_ABIS.firstOrNull() ?: "?" }}")
             appendLine("RAM: ${ramMb()} MB beállítva / ${NativeBridge.deviceTotalRamMb(this@MainActivity)} MB összesen")
@@ -622,6 +627,30 @@ class MainActivity : Activity() {
             }
         }
         showCrashDialog(version, state, detail)
+    }
+
+    /** A `:game` folyamat (a Minecraft JVM) még fut-e? */
+    private fun isGameProcessAlive(): Boolean {
+        val want = packageName + ":game"
+        try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val procs = am?.runningAppProcesses
+            if (!procs.isNullOrEmpty()) return procs.any { it.processName == want }
+        } catch (_: Throwable) {
+        }
+        return try {
+            File("/proc").listFiles()?.any { dir ->
+                val name = dir.name
+                if (name.isEmpty() || name[0] !in '0'..'9') return@any false
+                try {
+                    File(dir, "cmdline").readText().trim('\u0000', ' ', '\n') == want
+                } catch (_: Throwable) {
+                    false
+                }
+            } == true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /**
@@ -651,6 +680,15 @@ class MainActivity : Activity() {
             "unsupportedclassversionerror",
             "noclassdeffounderror",
             "exception in thread",
+            "exception:",
+            "caused by:",
+            "---- minecraft crash report ----",
+            "stackoverflowerror",
+            "unsatisfiedlinkerror",
+            "linkageerror",
+            "sigbus",
+            "sigill",
+            "sigabrt",
         )
         return log.lineSequence()
             .map { it.trim() }
@@ -672,7 +710,7 @@ class MainActivity : Activity() {
 
     private fun showCrashDialog(version: String, state: String, detail: String) {
         if (isFinishing || isDestroyed) return
-        val title = if (state == "failed") "Indítási hiba - Minecraft $version"
+        val title = if (state == "failed" || state == "starting") "Indítási hiba - Minecraft $version"
         else "A játék leállt - Minecraft $version"
         val dialog = AlertDialog.Builder(this)
             .setTitle(title)
