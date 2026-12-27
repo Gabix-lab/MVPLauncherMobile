@@ -34,6 +34,7 @@ import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
 
@@ -72,6 +73,9 @@ class MainActivity : Activity() {
         // példány naplóját/állapotát kell megnézni (crash log ablak).
         private const val LAUNCH_PREFS = "launch_state"
         private const val PENDING_VERSION = "pending_version"
+        // A rovid crash-log ("Masolas") ennyi karakterig terjed, hogy egy
+        // csevegouzenetbe (pl. Discord 2000 karakter) elferjen.
+        private const val CRASH_SHORT_MAX = 1850
 
         private val COLOR_BG = Color.parseColor("#101219")
         private val COLOR_CARD = Color.parseColor("#1B1E2A")
@@ -571,7 +575,8 @@ class MainActivity : Activity() {
         val version = prefs.getString(PENDING_VERSION, null) ?: return
         prefs.edit().remove(PENDING_VERSION).apply()
 
-        val logsDir = File(filesDir, "instances/$version/logs")
+        val instanceDir = File(filesDir, "instances/$version")
+        val logsDir = File(instanceDir, "logs")
         val statusFile = File(logsDir, "game-status.json")
         val logFile = File(logsDir, "game-stdout.log")
 
@@ -600,8 +605,16 @@ class MainActivity : Activity() {
             ""
         }
 
-        val errorLines = crashErrorLines(logText)
-        val detail = buildString {
+        // A Minecraft/Fabric Java-naplói nem a game-stdout.log-ba, hanem a
+        // logs/latest.log-ba és a crash-reports/ mappába kerülnek; a natív
+        // összeomlás (SIGSEGV stb.) nyoma pedig a logcatben van.
+        val latestText = readFileTail(File(logsDir, "latest.log"), 12000)
+        val crashReport = newestCrashReport(instanceDir)
+        val logcatLines = logcatCrashLines()
+        val stdoutErrors = crashErrorLines(logText)
+        val latestErrors = latestLogErrorLines(latestText)
+
+        val header = buildString {
             appendLine("Verzió: Minecraft $version")
             val stateText = when {
                 state.isEmpty() -> "ismeretlen"
@@ -613,10 +626,30 @@ class MainActivity : Activity() {
             appendLine("Eszköz: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}")
             appendLine("ABI: ${abiId.ifEmpty { Build.SUPPORTED_ABIS.firstOrNull() ?: "?" }}")
             appendLine("RAM: ${ramMb()} MB beállítva / ${NativeBridge.deviceTotalRamMb(this@MainActivity)} MB összesen")
-            if (errorLines.isNotEmpty()) {
+        }.trimEnd()
+
+        val detail = buildString {
+            appendLine(header)
+            if (stdoutErrors.isNotEmpty()) {
                 appendLine()
-                appendLine("Hibasorok:")
-                for (line in errorLines) appendLine(line)
+                appendLine("Hibasorok (game-stdout.log):")
+                for (line in stdoutErrors) appendLine(line.take(300))
+            }
+            if (latestErrors.isNotEmpty()) {
+                appendLine()
+                appendLine("Hibasorok (latest.log):")
+                for (line in latestErrors) appendLine(line.take(300))
+            }
+            if (logcatLines.isNotEmpty()) {
+                appendLine()
+                appendLine("--- logcat (összeomlás) ---")
+                for (line in logcatLines) appendLine(line.take(300))
+            }
+            if (crashReport != null) {
+                appendLine()
+                appendLine("--- crash-reports/${crashReport.first} ---")
+                append(crashReport.second.take(2500).trimEnd())
+                appendLine()
             }
             appendLine()
             if (logText.isNotBlank()) {
@@ -625,8 +658,152 @@ class MainActivity : Activity() {
             } else {
                 appendLine("(A game-stdout.log üres, vagy a JVM el sem indult.)")
             }
+            if (latestText.isNotBlank()) {
+                appendLine()
+                appendLine("--- latest.log (vége) ---")
+                append(logTail(latestText, 3000))
+            }
         }
-        showCrashDialog(version, state, detail)
+
+        // Csevegőbe (pl. Discord, 2000 karakter) is beillő rövid változat.
+        val short = buildString {
+            append(header)
+            val errBlock = buildString {
+                if (stdoutErrors.isNotEmpty()) {
+                    appendLine()
+                    appendLine("Hibasorok (game-stdout.log):")
+                    for (line in stdoutErrors.takeLast(4)) appendLine(line.take(220))
+                }
+                if (latestErrors.isNotEmpty()) {
+                    appendLine()
+                    appendLine("Hibasorok (latest.log):")
+                    for (line in latestErrors.takeLast(6)) appendLine(line.take(220))
+                }
+            }.trimEnd()
+            appendCrashBlock(this, errBlock, CRASH_SHORT_MAX)
+            if (logcatLines.isNotEmpty()) {
+                // A logcat-sorok idorendben vannak: az eleje a Fatal signal es a
+                // felso keretek, ez a lenyeg.
+                val block = "--- logcat ---\n" +
+                    logcatLines.take(6).joinToString("\n") { it.take(210) }
+                appendCrashBlock(this, block, CRASH_SHORT_MAX)
+            }
+            if (crashReport != null) {
+                val block = "--- crash-reports/${crashReport.first} ---\n" +
+                    crashReport.second.take(450).trimEnd()
+                appendCrashBlock(this, block, CRASH_SHORT_MAX)
+            }
+            if (logText.isNotBlank()) {
+                val block = "--- game-stdout.log vége ---\n" + logText.trimEnd().takeLast(450)
+                appendCrashBlock(this, block, CRASH_SHORT_MAX)
+            }
+        }
+        showCrashDialog(version, state, detail, short)
+    }
+
+    /** Egy szövegblokkot hozzáfűz a crash-összefoglalóhoz, ha még belefér a keretbe; különben levágja. */
+    private fun appendCrashBlock(sb: StringBuilder, block: String, limit: Int) {
+        if (block.isEmpty()) return
+        val remaining = limit - sb.length - 2
+        if (remaining <= 32) return
+        sb.append("\n\n")
+        if (block.length <= remaining) sb.append(block)
+        else sb.append(block.take(remaining - 1).trimEnd()).append("…")
+    }
+
+    /** Egy fájl utolsó [maxChars] karakterét olvassa be (nagy fájlnál sem tölti be az egészet). */
+    private fun readFileTail(file: File, maxChars: Int): String {
+        return try {
+            if (!file.isFile) return ""
+            val len = file.length()
+            if (len <= 0L) return ""
+            val want = minOf(len, maxChars.toLong() * 4 + 128)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(len - want)
+                val buf = ByteArray(want.toInt())
+                raf.readFully(buf)
+                val s = String(buf, Charsets.UTF_8)
+                val body = if (len > want) {
+                    val nl = s.indexOf('\n')
+                    if (nl >= 0) s.substring(nl + 1) else s
+                } else s
+                if (body.length <= maxChars) body else body.takeLast(maxChars)
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /** A legfrissebb Minecraft crash-report (ha az elmúlt ~15 percben keletkezett): (fájlnév, tartalom). */
+    private fun newestCrashReport(instanceDir: File): Pair<String, String>? {
+        return try {
+            val dir = File(instanceDir, "crash-reports")
+            val files = dir.listFiles { f -> f.isFile && f.name.startsWith("crash-") } ?: return null
+            val now = System.currentTimeMillis()
+            val newest = files.filter { now - it.lastModified() < 15 * 60 * 1000L }
+                .maxByOrNull { it.lastModified() } ?: return null
+            val text = newest.readText()
+            if (text.isBlank()) null else newest.name to text
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * A natív összeomlás (SIGSEGV, SIGABRT stb.) nyomai a logcatben. A :game a
+     * launcherrel azonos UID-n fut, a crash_dump is ezzel az UID-val írja a
+     * tombstone sorokat, ezért az app saját logcatje tartalmazza őket.
+     */
+    private fun logcatCrashLines(): List<String> {
+        return try {
+            val p = ProcessBuilder("logcat", "-d", "-t", "800", "-v", "threadtime")
+                .redirectErrorStream(true)
+                .start()
+            val text = p.inputStream.bufferedReader().use { it.readText() }
+            p.waitFor()
+            val frame = Regex("#(0[0-9]|1[0-2]) pc")
+            val keepKeys = listOf(
+                "fatal signal", "abort message", "backtrace:", "fatal exception",
+                "androidruntime", "jni detected error", "tombstone",
+                "mvplauncher:game", "mvplauncher:gam",
+            )
+            text.lineSequence()
+                .map { it.trim() }
+                .filter { l ->
+                    if (l.isEmpty()) return@filter false
+                    val lo = l.lowercase()
+                    if (keepKeys.any { lo.contains(it) }) return@filter true
+                    // A tombstone fejlece (pid, signal) es a felso keretek (#00-#12);
+                    // a regiszterdump es a hosszu verem alja nem kell.
+                    if (lo.contains(" f debug") || lo.contains(" f libc")) {
+                        if (frame.containsMatchIn(lo)) return@filter true
+                        if (lo.contains("signal ") || lo.contains(" pid:") || lo.contains(">>>")) return@filter true
+                        if (lo.contains("cause:")) return@filter true
+                    }
+                    false
+                }
+                .distinct()
+                .toList()
+                .takeLast(30)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /** Java-oldali hibasorok kiemelése a Minecraft latest.log-jából. */
+    private fun latestLogErrorLines(log: String): List<String> {
+        if (log.isBlank()) return emptyList()
+        val keys = listOf(
+            "exception", "error", "caused by:", "fatal", "crash", "outofmemory",
+            "failed to", "could not", "unable to",
+            "at net.minecraft", "at net.fabricmc", "at cpw.mods",
+            "at java.", "at jdk.", "at sun.", "at com.",
+        )
+        return log.lineSequence()
+            .map { it.trim() }
+            .filter { line -> line.isNotEmpty() && keys.any { line.contains(it, ignoreCase = true) } }
+            .toList()
+            .takeLast(12)
     }
 
     /** A `:game` folyamat (a Minecraft JVM) még fut-e? */
@@ -708,7 +885,7 @@ class MainActivity : Activity() {
         return "$head\n... ($omitted karakter kihagyva) ...\n$tail"
     }
 
-    private fun showCrashDialog(version: String, state: String, detail: String) {
+    private fun showCrashDialog(version: String, state: String, detail: String, short: String) {
         if (isFinishing || isDestroyed) return
         val title = if (state == "failed" || state == "starting") "Indítási hiba - Minecraft $version"
         else "A játék leállt - Minecraft $version"
@@ -716,6 +893,7 @@ class MainActivity : Activity() {
             .setTitle(title)
             .setMessage(detail)
             .setPositiveButton("Másolás", null)
+            .setNeutralButton("Teljes", null)
             .setNegativeButton("Bezárás", null)
             .create()
         dialog.setOnShowListener {
@@ -725,12 +903,19 @@ class MainActivity : Activity() {
                 textSize = 11f
             }
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("MVP Launcher crash log", detail))
-                Toast.makeText(this@MainActivity, "Crash log a vágólapra másolva", Toast.LENGTH_SHORT).show()
+                copyCrashLog(short, "Rövid crash log a vágólapra másolva")
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                copyCrashLog(detail, "Teljes crash log a vágólapra másolva")
             }
         }
         dialog.show()
+    }
+
+    private fun copyCrashLog(text: String, toast: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("MVP Launcher crash log", text))
+        Toast.makeText(this@MainActivity, toast, Toast.LENGTH_SHORT).show()
     }
 
     /** Az indítási terv megjelenítése (M1 nézet). */
