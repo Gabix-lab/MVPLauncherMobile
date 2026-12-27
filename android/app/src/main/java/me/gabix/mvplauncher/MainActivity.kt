@@ -608,11 +608,14 @@ class MainActivity : Activity() {
         // A Minecraft/Fabric Java-naplói nem a game-stdout.log-ba, hanem a
         // logs/latest.log-ba és a crash-reports/ mappába kerülnek; a natív
         // összeomlás (SIGSEGV stb.) nyoma pedig a logcatben van.
-        val latestText = readFileTail(File(logsDir, "latest.log"), 12000)
+        val latestFile = File(logsDir, "latest.log")
+        val latestText = readFileTail(latestFile, 60000)
         val crashReport = newestCrashReport(instanceDir)
         val logcatLines = logcatCrashLines()
         val stdoutErrors = crashErrorLines(logText)
         val latestErrors = latestLogErrorLines(latestText)
+        val latestLastLine = latestText.trimEnd().lineSequence()
+            .lastOrNull { it.isNotBlank() }?.trim()?.take(160)
 
         val header = buildString {
             appendLine("Verzió: Minecraft $version")
@@ -626,6 +629,13 @@ class MainActivity : Activity() {
             appendLine("Eszköz: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}")
             appendLine("ABI: ${abiId.ifEmpty { Build.SUPPORTED_ABIS.firstOrNull() ?: "?" }}")
             appendLine("RAM: ${ramMb()} MB beállítva / ${NativeBridge.deviceTotalRamMb(this@MainActivity)} MB összesen")
+            appendLine(
+                "latest.log: " + when {
+                    latestLastLine != null -> "utolsó sor: $latestLastLine"
+                    latestFile.isFile -> "üres"
+                    else -> "nincs (a Minecraft naplója el sem indult)"
+                }
+            )
         }.trimEnd()
 
         val detail = buildString {
@@ -640,10 +650,12 @@ class MainActivity : Activity() {
                 appendLine("Hibasorok (latest.log):")
                 for (line in latestErrors) appendLine(line.take(300))
             }
+            appendLine()
+            appendLine("--- logcat (összeomlás) ---")
             if (logcatLines.isNotEmpty()) {
-                appendLine()
-                appendLine("--- logcat (összeomlás) ---")
                 for (line in logcatLines) appendLine(line.take(300))
+            } else {
+                appendLine("(nincs benne összeomlás-nyom: a rendszer állíthatta le a folyamatot, pl. kevés memória miatt - próbálj kisebb RAM-ot)")
             }
             if (crashReport != null) {
                 appendLine()
@@ -682,11 +694,17 @@ class MainActivity : Activity() {
             }.trimEnd()
             appendCrashBlock(this, errBlock, CRASH_SHORT_MAX)
             if (logcatLines.isNotEmpty()) {
-                // A logcat-sorok idorendben vannak: az eleje a Fatal signal es a
-                // felso keretek, ez a lenyeg.
+                // A logcat-sorok időrendben vannak: az eleje a Fatal signal és a
+                // felső keretek, ez a lényeg.
                 val block = "--- logcat ---\n" +
                     logcatLines.take(6).joinToString("\n") { it.take(210) }
                 appendCrashBlock(this, block, CRASH_SHORT_MAX)
+            } else {
+                appendCrashBlock(
+                    this,
+                    "--- logcat ---\n(nincs összeomlás-nyom: a rendszer állíthatta le a folyamatot, pl. kevés memória miatt - próbálj kisebb RAM-ot, pl. 2048-3072 MB)",
+                    CRASH_SHORT_MAX
+                )
             }
             if (crashReport != null) {
                 val block = "--- crash-reports/${crashReport.first} ---\n" +
@@ -756,7 +774,7 @@ class MainActivity : Activity() {
      */
     private fun logcatCrashLines(): List<String> {
         return try {
-            val p = ProcessBuilder("logcat", "-d", "-t", "800", "-v", "threadtime")
+            val p = ProcessBuilder("logcat", "-d", "-t", "2000", "-v", "threadtime")
                 .redirectErrorStream(true)
                 .start()
             val text = p.inputStream.bufferedReader().use { it.readText() }
@@ -765,26 +783,33 @@ class MainActivity : Activity() {
             val keepKeys = listOf(
                 "fatal signal", "abort message", "backtrace:", "fatal exception",
                 "androidruntime", "jni detected error", "tombstone",
-                "mvplauncher:game", "mvplauncher:gam",
+                ">>> me.gabix",
+            )
+            // A folyamat indulasakor keletkezo sorok (Zygote, ActivityThread, HWUI,
+            // HyperOS szolgaltatasok) nem hiba, ezek ne toljak ki a lenyeget.
+            val noise = listOf(
+                "zygote", "activitythread", "hwui", "renderturbo", "resmonitor",
+                "blurutils", "process created", "setembeddedparam", "prewarm",
             )
             text.lineSequence()
                 .map { it.trim() }
                 .filter { l ->
                     if (l.isEmpty()) return@filter false
                     val lo = l.lowercase()
+                    if (noise.any { lo.contains(it) }) return@filter false
                     if (keepKeys.any { lo.contains(it) }) return@filter true
                     // A tombstone fejlece (pid, signal) es a felso keretek (#00-#12);
                     // a regiszterdump es a hosszu verem alja nem kell.
                     if (lo.contains(" f debug") || lo.contains(" f libc")) {
                         if (frame.containsMatchIn(lo)) return@filter true
-                        if (lo.contains("signal ") || lo.contains(" pid:") || lo.contains(">>>")) return@filter true
+                        if (lo.contains("signal ") || lo.contains(" pid:")) return@filter true
                         if (lo.contains("cause:")) return@filter true
                     }
                     false
                 }
                 .distinct()
                 .toList()
-                .takeLast(30)
+                .takeLast(40)
         } catch (_: Throwable) {
             emptyList()
         }
