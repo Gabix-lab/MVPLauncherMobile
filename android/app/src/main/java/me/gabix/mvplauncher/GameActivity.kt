@@ -496,9 +496,31 @@ class GameActivity : Activity() {
     }
 
     private fun exitProcess() {
+        markCancelledIfStarting()
         bg.shutdownNow()
         Process.killProcess(Process.myPid())
         finish()
+    }
+
+    /**
+     * Ha a felhasználó még az indítás előtt lép ki (Back / "Folyamat leállítása"),
+     * ne tűnjön összeomlásnak: a `starting` állapotot `exited`-re írjuk, így a
+     * főképernyő nem mutat crash log ablakot. A `failed` állapotot meghagyjuk,
+     * hogy a hiba oka a launcherben is látszódjon.
+     */
+    private fun markCancelledIfStarting() {
+        try {
+            if (!::statusFile.isInitialized) return
+            if (!statusFile.isFile) return
+            val o = JSONObject(statusFile.readText())
+            if (o.optString("state") == "starting") {
+                o.put("state", "exited")
+                o.put("message", "Az indítás megszakítva.")
+                o.put("updatedAt", System.currentTimeMillis())
+                statusFile.writeText(o.toString())
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     // --- Képernyő-billentyűzet (HUD „KEYBOARD” gomb) → GLFW ---

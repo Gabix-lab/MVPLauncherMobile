@@ -1,6 +1,10 @@
 package me.gabix.mvplauncher
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -26,8 +30,10 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
 
@@ -61,6 +67,11 @@ class MainActivity : Activity() {
         private const val RAM_MAX_32BIT = 768
 
         private const val REQ_MS_LOGIN = 4001
+
+        // Az indított játék verziója: ebből tudjuk visszatéréskor, hogy melyik
+        // példány naplóját/állapotát kell megnézni (crash log ablak).
+        private const val LAUNCH_PREFS = "launch_state"
+        private const val PENDING_VERSION = "pending_version"
 
         private val COLOR_BG = Color.parseColor("#101219")
         private val COLOR_CARD = Color.parseColor("#1B1E2A")
@@ -210,7 +221,10 @@ class MainActivity : Activity() {
         handler.post(poller)
         // Visszatéréskor (pl. Microsoft-bejelentkezés vagy játék után) a beállításfájl
         // változhatott (új MS-profil, frissített token): olvassuk be újra.
-        if (nativeOk) reloadSettingsAsync()
+        if (nativeOk) {
+            reloadSettingsAsync()
+            checkLaunchCrash()
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -536,7 +550,149 @@ class MainActivity : Activity() {
         }
         message = null
         refreshUi()
+        getSharedPreferences(LAUNCH_PREFS, MODE_PRIVATE).edit()
+            .putString(PENDING_VERSION, version)
+            .apply()
         startActivity(Intent(this, GameActivity::class.java).putExtra("version", version))
+    }
+
+    // --- Crash log (indítási hiba) -------------------------------------------
+
+    /**
+     * A `GameActivity` külön `:game` folyamatban fut. Ha a JVM el sem indul
+     * (pl. nem tudja lefoglalni a kért heapet), a HotSpot kilép, a `:game`
+     * folyamat meghal, és a rendszer csendben visszadob erre a képernyőre.
+     * Ilyenkor a `game-status.json` még `starting` (vagy `failed`), a
+     * `game-stdout.log` pedig tartalmazza a hiba okát. Ezt itt egy másolható
+     * ablakban mutatjuk meg, hogy a felhasználó el tudja küldeni.
+     */
+    private fun checkLaunchCrash() {
+        val prefs = getSharedPreferences(LAUNCH_PREFS, MODE_PRIVATE)
+        val version = prefs.getString(PENDING_VERSION, null) ?: return
+        prefs.edit().remove(PENDING_VERSION).apply()
+
+        val logsDir = File(filesDir, "instances/$version/logs")
+        val statusFile = File(logsDir, "game-status.json")
+        val logFile = File(logsDir, "game-stdout.log")
+
+        var state = ""
+        var statusMsg = ""
+        try {
+            if (statusFile.isFile) {
+                val o = JSONObject(statusFile.readText())
+                state = o.optString("state")
+                statusMsg = o.optString("message")
+            }
+        } catch (_: Throwable) {
+        }
+
+        // Csak akkor jelezzünk hibát, ha a játék el sem jutott a futásig
+        // (starting), vagy explicit hibával állt le (failed). A rendes kilépés
+        // (exited) és a futó játék bezárása (running) nem crash.
+        val crashed = state.isEmpty() || state == "starting" || state == "failed"
+        if (!crashed) return
+
+        val logText = try {
+            if (logFile.isFile) logFile.readText() else ""
+        } catch (_: Throwable) {
+            ""
+        }
+
+        val errorLines = crashErrorLines(logText)
+        val detail = buildString {
+            appendLine("Verzió: Minecraft $version")
+            appendLine(
+                "Állapot: ${if (state.isEmpty()) "ismeretlen" else state}" +
+                    (if (statusMsg.isNotEmpty()) " - ${shortStatusMessage(statusMsg)}" else "")
+            )
+            appendLine("Eszköz: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}")
+            appendLine("ABI: ${abiId.ifEmpty { Build.SUPPORTED_ABIS.firstOrNull() ?: "?" }}")
+            appendLine("RAM: ${ramMb()} MB beállítva / ${NativeBridge.deviceTotalRamMb(this@MainActivity)} MB összesen")
+            if (errorLines.isNotEmpty()) {
+                appendLine()
+                appendLine("Hibasorok:")
+                for (line in errorLines) appendLine(line)
+            }
+            appendLine()
+            if (logText.isNotBlank()) {
+                appendLine("--- game-stdout.log ---")
+                append(logTail(logText))
+            } else {
+                appendLine("(A game-stdout.log üres, vagy a JVM el sem indult.)")
+            }
+        }
+        showCrashDialog(version, state, detail)
+    }
+
+    /**
+     * A `failed` állapot üzenete néha a teljes JVM-opciólistát is tartalmazza
+     * (hosszú classpath); a hibátípus szempontjából az eleje a lényeg.
+     */
+    private fun shortStatusMessage(msg: String, max: Int = 400): String {
+        val cut = msg.indexOf(" (opciók:")
+        val base = (if (cut > 0) msg.substring(0, cut) else msg).replace(Regex("\\s+"), " ").trim()
+        return if (base.length <= max) base else base.take(max).trimEnd() + "..."
+    }
+
+    /** A naplóból kiemeli a tipikus JVM/Minecraft indítási hibasorokat. */
+    private fun crashErrorLines(log: String): List<String> {
+        if (log.isBlank()) return emptyList()
+        val keys = listOf(
+            "error occurred during initialization of vm",
+            "could not reserve enough space",
+            "could not create the java virtual machine",
+            "unrecognized vm option",
+            "unrecognized option",
+            "missing or invalid",
+            "fatal error",
+            "fatal exception",
+            "sigsegv",
+            "outofmemoryerror",
+            "unsupportedclassversionerror",
+            "noclassdeffounderror",
+            "exception in thread",
+        )
+        return log.lineSequence()
+            .map { it.trim() }
+            .filter { line -> line.isNotEmpty() && keys.any { line.contains(it, ignoreCase = true) } }
+            .distinct()
+            .toList()
+            .takeLast(8)
+    }
+
+    /** A napló rövidített része: az eleje (indítási hibák) és a vége (utolsó sorok). */
+    private fun logTail(text: String, max: Int = 6000): String {
+        val trimmed = text.trimEnd()
+        if (trimmed.length <= max) return trimmed
+        val head = trimmed.take(max / 3).trimEnd()
+        val tail = trimmed.takeLast(max * 2 / 3).trimStart()
+        val omitted = trimmed.length - head.length - tail.length
+        return "$head\n... ($omitted karakter kihagyva) ...\n$tail"
+    }
+
+    private fun showCrashDialog(version: String, state: String, detail: String) {
+        if (isFinishing || isDestroyed) return
+        val title = if (state == "failed") "Indítási hiba - Minecraft $version"
+        else "A játék leállt - Minecraft $version"
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(detail)
+            .setPositiveButton("Másolás", null)
+            .setNegativeButton("Bezárás", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.findViewById<TextView>(android.R.id.message)?.apply {
+                setTextIsSelectable(true)
+                typeface = Typeface.MONOSPACE
+                textSize = 11f
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("MVP Launcher crash log", detail))
+                Toast.makeText(this@MainActivity, "Crash log a vágólapra másolva", Toast.LENGTH_SHORT).show()
+            }
+        }
+        dialog.show()
     }
 
     /** Az indítási terv megjelenítése (M1 nézet). */
