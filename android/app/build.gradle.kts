@@ -11,8 +11,8 @@ android {
         applicationId = "me.gabix.mvplauncher"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.0.3"
+        versionCode = 4
+        versionName = "0.0.4"
 
         // Csak a Rust híd által támogatott ABI-k. A jniLibs/<ABI>/libandroid_bridge.so
         // fájlokat a cargo-ndk teszi be (build-android.ps1), nem a Gradle.
