@@ -502,6 +502,30 @@ class GameActivity : Activity() {
         finish()
     }
 
+    /** „Force quit” a menüben: megerősítés után azonnal leállítja a játék folyamatát. */
+    private fun confirmForceQuit() {
+        closeDrawer()
+        AlertDialog.Builder(this)
+            .setTitle("Force quit")
+            .setMessage("Kényszerítve leállítod a játék folyamatát. A nem mentett játék elveszik.")
+            .setPositiveButton("Force quit") { _, _ -> forceQuit() }
+            .setNegativeButton("Mégse", null)
+            .show()
+    }
+
+    /**
+     * Azonnali, kényszerített kilépés: a szándékos kilépést jelöljük (hogy a
+     * főképernyő ne mutasson crash log ablakt), majd a játékot futtató
+     * folyamatot (a ":game" folyamatot) SIGKILL-lel, a Minecraft saját
+     * leállítási folyamata nélkül leállítjuk.
+     */
+    private fun forceQuit() {
+        markExitedIfActive()
+        try { bg.shutdownNow() } catch (_: Throwable) {}
+        Process.killProcess(Process.myPid())
+        Runtime.getRuntime().halt(0)
+    }
+
     /**
      * Ha a felhasználó szándékosan lép ki (Back / "Folyamat leállítása"),
      * ne tűnjön összeomlásnak: a `starting` és a `running` állapotot `exited`-re
@@ -2232,6 +2256,7 @@ class GameActivity : Activity() {
             "Send custom keycode" to { showCustomKeycodeDialog() },
             "Quick settings" to { openQuickSettings() },
             "Custom controls" to { enterControlEditor() },
+            "Force quit" to { confirmForceQuit() },
         )
         drawerItems.forEachIndexed { i, (label, action) ->
             addPanelRow(drawerPanel, panelRow(label, action), first = i == 0)
