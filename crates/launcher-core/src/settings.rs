@@ -115,6 +115,10 @@ pub struct Settings {
     pub java_preset: String,
     #[serde(alias = "JavaArgs")]
     pub java_args: String,
+    /// Automatikus launcher-frissítés ellenőrzése indításkor (a desktop
+    /// launcherhez hasonlóan). Alapból be van kapcsolva.
+    #[serde(alias = "AutoUpdate", alias = "AutoUpdateEnabled", alias = "autoUpdateEnabled")]
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -130,6 +134,7 @@ impl Default for Settings {
             theme: default_theme(),
             java_preset: default_java_preset(),
             java_args: String::new(),
+            auto_update: true,
         }
     }
 }
@@ -299,6 +304,7 @@ mod tests {
         assert!(v.get("selectedVersion").is_some());
         assert!(v.get("selectedGameVersion").is_none());
         assert_eq!(v["autoJoinEnabled"], false);
+        assert_eq!(v["autoUpdate"], true);
         assert_eq!(v["ramMb"], 4096);
     }
 
@@ -346,6 +352,7 @@ mod tests {
             theme: String::new(),
             java_preset: String::new(),
             java_args: String::new(),
+            auto_update: false,
         };
         s.normalize();
         assert_eq!(s.profiles.len(), 1);
@@ -380,5 +387,18 @@ mod tests {
         fs::write(&path, "{ nem json").unwrap();
         let loaded = Settings::load(&path);
         assert_eq!(loaded, Settings::default());
+    }
+
+    #[test]
+    fn auto_update_defaults_true_and_round_trips() {
+        // Régi settings.json (autoUpdate mező nélkül) betöltésekor be van kapcsolva.
+        let legacy: Settings = serde_json::from_str(r#"{"ramMb":2048}"#).unwrap();
+        assert!(legacy.auto_update);
+        let mut s = Settings::default();
+        s.auto_update = false;
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["autoUpdate"], false);
+        let back: Settings = serde_json::from_value(v).unwrap();
+        assert!(!back.auto_update);
     }
 }

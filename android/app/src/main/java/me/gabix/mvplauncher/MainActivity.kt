@@ -10,10 +10,12 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings as AndroidSettings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -35,6 +37,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
 
@@ -76,6 +80,19 @@ class MainActivity : Activity() {
         // A rovid crash-log ("Masolas") ennyi karakterig terjed, hogy egy
         // csevegouzenetbe (pl. Discord 2000 karakter) elferjen.
         private const val CRASH_SHORT_MAX = 1850
+
+        // Launcher-frissítés: ugyanaz a GitHub Releases alapú ellenőrzés, mint
+        // a desktop launcherben (indításkor + 30 percenként, Beállításokban
+        // pedig kézi keresés és telepítés).
+        private const val UPDATE_API_URL =
+            "https://api.github.com/repos/Gabix-lab/MVPLauncherMobile/releases/latest"
+        private const val UPDATE_AUTO_DELAY_MS = 2500L
+        private const val UPDATE_AUTO_INTERVAL_MS = 30 * 60 * 1000L
+        private const val UPDATE_DIR = "updates"
+        // Az Android a telepítési engedély (REQUEST_INSTALL_PACKAGES) változásakor
+        // kilövi az appot, ezért a letöltött APK útját lemezre is elmentjük.
+        private const val UPDATE_PREFS = "update_state"
+        private const val PENDING_APK = "pending_apk"
 
         private val COLOR_BG = Color.parseColor("#101219")
         private val COLOR_CARD = Color.parseColor("#1B1E2A")
@@ -179,6 +196,19 @@ class MainActivity : Activity() {
     private lateinit var ramSeek: SeekBar
     private lateinit var autoJoinCheck: CheckBox
     private lateinit var autoJoinInput: EditText
+    private lateinit var autoUpdateCheck: CheckBox
+    private lateinit var updateStatusView: TextView
+    private lateinit var updateCheckButton: Button
+
+    // Launcher-frissítés állapota
+    private class LauncherRelease(val version: String, val apkUrl: String)
+    private var latestUpdate: LauncherRelease? = null
+    private var updateAvailable = false
+    private var updateCheckInFlight = false
+    private var downloadingUpdate = false
+    private var lastAutoUpdateCheckAt = 0L
+    private var updateStatusText = ""
+    private var updateStatusColor = COLOR_MUTED
 
     // Napló fül
     private lateinit var logView: TextView
@@ -189,6 +219,16 @@ class MainActivity : Activity() {
             if (!resumed) return
             pollOnce()
             handler.postDelayed(this, POLL_MS)
+        }
+    }
+
+    /** Csendes (nem felugró) automatikus frissítés-ellenőrzés, mint a desktopon. */
+    private val autoUpdateChecker = object : Runnable {
+        override fun run() {
+            if (!resumed) return
+            if (!settings.optBoolean("autoUpdate", true)) return
+            lastAutoUpdateCheckAt = System.currentTimeMillis()
+            checkLauncherUpdate(silent = true)
         }
     }
 
@@ -228,6 +268,8 @@ class MainActivity : Activity() {
         if (nativeOk) {
             reloadSettingsAsync()
             checkLaunchCrash()
+            maybeScheduleAutoUpdateCheck()
+            maybeResumePendingInstall()
         }
     }
 
@@ -256,6 +298,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         resumed = false
         handler.removeCallbacks(poller)
+        handler.removeCallbacks(autoUpdateChecker)
         super.onPause()
     }
 
@@ -1107,6 +1150,7 @@ class MainActivity : Activity() {
             tabButtons.add(b)
         }
         root.addView(nav, matchWidth())
+        updateSettingsTabLabel()
 
         setContentView(root)
     }
@@ -1813,6 +1857,33 @@ class MainActivity : Activity() {
         col.addView(joinCard, matchWidth())
         col.addView(vSpace(12))
 
+        val updateCard = card()
+        updateCard.addView(label("FRISSÍTÉS", 11f, COLOR_MUTED, bold = true).apply { letterSpacing = 0.12f })
+        updateCard.addView(vSpace(4))
+        updateCard.addView(label("Jelenlegi verzió: v${currentVersionName()}", 13f, COLOR_TEXT))
+        updateCard.addView(vSpace(4))
+        autoUpdateCheck = CheckBox(this).apply {
+            text = "Automatikus frissítés-ellenőrzés indításkor"
+            textSize = 15f
+            setTextColor(COLOR_TEXT)
+            buttonTintList = ColorStateList.valueOf(COLOR_ACCENT)
+            isChecked = settings.optBoolean("autoUpdate", true)
+            setPadding(0, 0, 0, 0)
+        }
+        updateCard.addView(autoUpdateCheck)
+        updateStatusView = label(
+            updateStatusText.ifEmpty { "Még nem volt frissítés-ellenőrzés." },
+            12f,
+            updateStatusColor
+        )
+        updateCard.addView(updateStatusView)
+        updateCard.addView(vSpace(6))
+        updateCheckButton = actionButton("Frissítés keresése")
+        updateCheckButton.setOnClickListener { checkLauncherUpdate(silent = false) }
+        updateCard.addView(updateCheckButton, matchWidth())
+        col.addView(updateCard, matchWidth())
+        col.addView(vSpace(12))
+
         val save = actionButton("Beállítások mentése", primary = true).apply {
             textSize = 15f
             setPadding(dp(16), dp(13), dp(16), dp(13))
@@ -1850,6 +1921,7 @@ class MainActivity : Activity() {
         updateRamLabel(ram)
         autoJoinCheck.isChecked = settings.optBoolean("autoJoinEnabled", false)
         autoJoinInput.setText(settings.str("autoJoinAddress"))
+        autoUpdateCheck.isChecked = settings.optBoolean("autoUpdate", true)
     }
 
     private fun saveSettingsForm() {
@@ -1858,6 +1930,7 @@ class MainActivity : Activity() {
         merged.put("ramMb", ram)
         merged.put("autoJoinEnabled", autoJoinCheck.isChecked)
         merged.put("autoJoinAddress", autoJoinInput.text.toString().trim())
+        merged.put("autoUpdate", autoUpdateCheck.isChecked)
         settings = merged
         val text = settings.toString()
         bg.execute {
@@ -1867,12 +1940,323 @@ class MainActivity : Activity() {
                 if (r.optBoolean("ok", false)) {
                     syncSettingsForm()
                     setMessage("Beállítások mentve.")
+                    if (settings.optBoolean("autoUpdate", true)) {
+                        maybeScheduleAutoUpdateCheck()
+                    } else {
+                        handler.removeCallbacks(autoUpdateChecker)
+                    }
                 }
                 refreshUi()
             }
         }
     }
 
+    // --- Launcher frissítése --------------------------------------------------
+
+    private fun currentVersionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
+    } catch (_: Throwable) {
+        "0"
+    }
+
+    /** Szemantikus verzió-összehasonlítás ("0.0.7" < "0.0.8"). */
+    private fun compareVersions(a: String, b: String): Int {
+        fun parts(v: String): List<Int> =
+            v.trim().trimStart('v', 'V').split('.', '-', '+')
+                .map { part -> part.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+        val pa = parts(a)
+        val pb = parts(b)
+        val n = maxOf(pa.size, pb.size)
+        for (i in 0 until n) {
+            val d = (pa.getOrNull(i) ?: 0) - (pb.getOrNull(i) ?: 0)
+            if (d != 0) return if (d > 0) 1 else -1
+        }
+        return 0
+    }
+
+    /** A GitHub legfrissebb kiadása (tag + APK melléklet URL-je). Blokkoló hálózati hívás. */
+    private fun fetchLatestRelease(): LauncherRelease {
+        val conn = (URL(UPDATE_API_URL).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10000
+            readTimeout = 10000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "MVPLauncherMobile")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw RuntimeException("GitHub API: HTTP $code")
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(text)
+            val version = json.optString("tag_name", "").trim().trimStart('v', 'V')
+            if (version.isEmpty()) throw RuntimeException("a kiadásnak nincs verziószáma")
+            var apkUrl = ""
+            val assets = json.optJSONArray("assets")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val name = a.optString("name", "")
+                    if (name.endsWith(".apk", ignoreCase = true)) {
+                        apkUrl = a.optString("browser_download_url", "")
+                        if (apkUrl.isNotEmpty()) break
+                    }
+                }
+            }
+            return LauncherRelease(version, apkUrl)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun setUpdateStatus(text: String, color: Int = COLOR_MUTED) {
+        updateStatusText = text
+        updateStatusColor = color
+        if (::updateStatusView.isInitialized) {
+            updateStatusView.text = text
+            updateStatusView.setTextColor(color)
+        }
+    }
+
+    private fun updateSettingsTabLabel() {
+        if (tabButtons.size <= TAB_SETTINGS) return
+        tabButtons[TAB_SETTINGS].text = if (updateAvailable) "Beállítások •" else "Beállítások"
+    }
+
+    /** Automatikus ellenőrzés ütemezése (indításkor 2,5 mp múlva, utána 30 percenként). */
+    private fun maybeScheduleAutoUpdateCheck() {
+        handler.removeCallbacks(autoUpdateChecker)
+        if (!resumed) return
+        if (!settings.optBoolean("autoUpdate", true)) return
+        val now = System.currentTimeMillis()
+        val delay = if (lastAutoUpdateCheckAt == 0L) {
+            UPDATE_AUTO_DELAY_MS
+        } else {
+            val elapsed = now - lastAutoUpdateCheckAt
+            if (elapsed < 0 || elapsed >= UPDATE_AUTO_INTERVAL_MS) UPDATE_AUTO_DELAY_MS
+            else UPDATE_AUTO_INTERVAL_MS - elapsed
+        }
+        handler.postDelayed(autoUpdateChecker, delay)
+    }
+
+    /**
+     * Frissítés keresése a GitHub legfrissebb kiadásánál. [silent] = true esetén
+     * (automatikus ellenőrzés) nem nyit párbeszédet, csak a státuszt és a
+     * Beállítások fül jelzését frissíti – mint a desktop launcherben.
+     */
+    private fun checkLauncherUpdate(silent: Boolean) {
+        if (updateCheckInFlight) return
+        if (silent && !settings.optBoolean("autoUpdate", true)) return
+        updateCheckInFlight = true
+        if (!silent) {
+            if (::updateCheckButton.isInitialized) updateCheckButton.isEnabled = false
+            setUpdateStatus("Frissítés keresése...", COLOR_MUTED)
+        }
+        Thread({
+            try {
+                val release = fetchLatestRelease()
+                val current = currentVersionName()
+                val newer = compareVersions(release.version, current) > 0
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    updateCheckInFlight = false
+                    if (::updateCheckButton.isInitialized) updateCheckButton.isEnabled = true
+                    if (newer) {
+                        latestUpdate = release
+                        updateAvailable = true
+                        updateSettingsTabLabel()
+                        setUpdateStatus(
+                            "Új verzió érhető el: ${release.version} (telepítve: v$current)",
+                            COLOR_WARN
+                        )
+                        if (!silent) showUpdateDialog(current, release)
+                    } else {
+                        latestUpdate = null
+                        updateAvailable = false
+                        updateSettingsTabLabel()
+                        setUpdateStatus("A launcher naprakész. (v$current)", COLOR_SUCCESS)
+                        if (!silent) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "A launcher naprakész. (v$current)",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                    maybeScheduleAutoUpdateCheck()
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    updateCheckInFlight = false
+                    if (::updateCheckButton.isInitialized) updateCheckButton.isEnabled = true
+                    val msg = "Nem sikerült ellenőrizni a frissítést: ${e.message ?: e.javaClass.simpleName}"
+                    setUpdateStatus(msg, COLOR_ERROR)
+                    if (!silent) Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    maybeScheduleAutoUpdateCheck()
+                }
+            }
+        }, "mvp-update-check").start()
+    }
+
+    private fun showUpdateDialog(current: String, release: LauncherRelease) {
+        AlertDialog.Builder(this)
+            .setTitle("MVP Launcher frissítés")
+            .setMessage(
+                "Új verzió érhető el: ${release.version}\n\n" +
+                    "Jelenlegi: v$current\n\n" +
+                    "Telepíted most? Az APK letöltődik, és megnyílik a telepítő."
+            )
+            .setPositiveButton("Telepítés") { _, _ -> downloadAndInstallUpdate(release) }
+            .setNegativeButton("Mégse", null)
+            .show()
+    }
+
+    /** Az új APK letöltése a cacheDir/updates mappába, majd a telepítő megnyitása. */
+    private fun downloadAndInstallUpdate(release: LauncherRelease) {
+        if (downloadingUpdate) return
+        if (release.apkUrl.isBlank()) {
+            val msg = "A kiadásban nincs letölthető APK."
+            setUpdateStatus(msg, COLOR_ERROR)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            return
+        }
+        downloadingUpdate = true
+        if (::updateCheckButton.isInitialized) updateCheckButton.isEnabled = false
+        setUpdateStatus("Frissítés letöltése... 0%", COLOR_MUTED)
+        Thread({
+            try {
+                val dir = File(cacheDir, UPDATE_DIR)
+                if (dir.exists()) dir.listFiles()?.forEach { it.delete() }
+                dir.mkdirs()
+                val safeName =
+                    "MVPLauncherMobile-v${release.version.replace(Regex("[^0-9A-Za-z._-]"), "_")}.apk"
+                val file = File(dir, safeName)
+                val conn = (URL(release.apkUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "MVPLauncherMobile")
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code !in 200..299) throw RuntimeException("HTTP $code")
+                    val total = conn.contentLengthLong
+                    conn.inputStream.use { input ->
+                        file.outputStream().use { out ->
+                            val buf = ByteArray(16 * 1024)
+                            var done = 0L
+                            var lastPct = -1
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                done += n
+                                if (total > 0) {
+                                    val pct = ((done * 100) / total).toInt()
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        runOnUiThread {
+                                            if (!isFinishing && !isDestroyed) {
+                                                setUpdateStatus("Frissítés letöltése... $pct%", COLOR_MUTED)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+                if (!file.isFile || file.length() <= 0L) throw RuntimeException("üres APK")
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    downloadingUpdate = false
+                    if (::updateCheckButton.isInitialized) updateCheckButton.isEnabled = true
+                    setUpdateStatus("Letöltve: ${file.name} (${formatSize(file.length())})", COLOR_SUCCESS)
+                    openInstaller(file)
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    downloadingUpdate = false
+                    if (::updateCheckButton.isInitialized) updateCheckButton.isEnabled = true
+                    val msg = "A frissítés letöltése nem sikerült: ${e.message ?: e.javaClass.simpleName}"
+                    setUpdateStatus(msg, COLOR_ERROR)
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "mvp-update-download").start()
+    }
+
+    private fun setPendingInstall(file: File?) {
+        val edit = getSharedPreferences(UPDATE_PREFS, MODE_PRIVATE).edit()
+        if (file == null) edit.remove(PENDING_APK) else edit.putString(PENDING_APK, file.absolutePath)
+        edit.apply()
+    }
+
+    /** Telepítési engedély ellenőrzése, majd a rendszer telepítőjének megnyitása. */
+    private fun openInstaller(file: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            setPendingInstall(file)
+            setUpdateStatus("Engedélyezd az ismeretlen alkalmazások telepítését, majd térj vissza!", COLOR_WARN)
+            AlertDialog.Builder(this)
+                .setTitle("Telepítési engedély")
+                .setMessage(
+                    "Az APK telepítéséhez engedélyezned kell a launchernek az ismeretlen alkalmazások telepítését. " +
+                        "A beállítások megnyílik; engedélyezés után térj vissza ide."
+                )
+                .setPositiveButton("Beállítások") { _, _ ->
+                    try {
+                        startActivity(
+                            Intent(
+                                AndroidSettings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    } catch (e: Throwable) {
+                        Toast.makeText(
+                            this,
+                            "Nem sikerült megnyitni a beállításokat: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+                .setNegativeButton("Mégse") { _, _ -> setPendingInstall(null) }
+                .show()
+            return
+        }
+        launchInstaller(file)
+    }
+
+    private fun launchInstaller(file: File) {
+        try {
+            setPendingInstall(null)
+            val uri = Uri.parse("content://${packageName}.updates/${Uri.encode(file.name)}")
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            setUpdateStatus("Telepítő megnyitva. Erősítsd meg a telepítést.", COLOR_SUCCESS)
+        } catch (e: Throwable) {
+            val msg = "A telepítő megnyitása nem sikerült: ${e.message ?: e.javaClass.simpleName}"
+            setUpdateStatus(msg, COLOR_ERROR)
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun maybeResumePendingInstall() {
+        val path = getSharedPreferences(UPDATE_PREFS, MODE_PRIVATE).getString(PENDING_APK, null)
+            ?: return
+        val file = File(path)
+        if (!file.isFile) {
+            setPendingInstall(null)
+            return
+        }
+        if (packageManager.canRequestPackageInstalls()) {
+            launchInstaller(file)
+        }
+    }
     // --- Napló fül ------------------------------------------------------------
 
     private fun buildLogTab(): View {
